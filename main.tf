@@ -120,41 +120,72 @@ resource "aws_instance" "web" {
 }
 
 ############################################
-# Nuevos objetos: bucket S3 por ambiente
+# Nuevos objetos: grupo de logs de CloudWatch por ambiente
+# (retención parametrizada: más días en los ambientes productivos)
 ############################################
-resource "random_id" "sufijo" {
+resource "aws_cloudwatch_log_group" "app" {
+  name              = "/${var.proyecto}/${var.ambiente}/app"
+  retention_in_days = lookup(var.retencion_logs_dias, var.ambiente, 1)
+
+  tags = { Name = "${local.prefijo}-logs" }
+}
+
+############################################
+# Nuevos objetos: bucket S3 por ambiente
+#
+# El Learner Lab bloquea (SCP) s3:GetBucketObjectLockConfiguration, una
+# lectura que el recurso aws_s3_bucket hace siempre. Por eso el bucket
+# se crea y elimina con la AWS CLI desde terraform_data, y su
+# configuración (acceso público, cifrado, versionado) sigue en Terraform.
+############################################
+resource "random_id" "sufijo_bucket" {
   byte_length = 3
 }
 
-resource "aws_s3_bucket" "datos" {
-  bucket        = "${local.prefijo}-datos-${random_id.sufijo.hex}"
-  force_destroy = !local.es_produccion
+resource "terraform_data" "bucket_datos" {
+  input = {
+    nombre = "${local.prefijo}-datos-${random_id.sufijo_bucket.hex}"
+    region = local.region
+  }
 
-  tags = { Name = "${local.prefijo}-datos" }
+  # Si cambia el nombre o la región, el bucket se vuelve a crear
+  triggers_replace = [local.prefijo, local.region, random_id.sufijo_bucket.hex]
+
+  provisioner "local-exec" {
+    command = "aws s3 mb s3://${self.input.nombre} --region ${self.input.region}"
+  }
+
+  provisioner "local-exec" {
+    when    = destroy
+    command = "aws s3 rb s3://${self.output.nombre} --force --region ${self.output.region}"
+  }
 }
 
 # Bloqueo de acceso público en todos los ambientes
 resource "aws_s3_bucket_public_access_block" "datos" {
-  bucket                  = aws_s3_bucket.datos.id
+  bucket                  = terraform_data.bucket_datos.output.nombre
   block_public_acls       = true
   block_public_policy     = true
   ignore_public_acls      = true
   restrict_public_buckets = true
 }
 
-# Versionado solo en staging y prod (condicional)
-resource "aws_s3_bucket_versioning" "datos" {
-  bucket = aws_s3_bucket.datos.id
-  versioning_configuration {
-    status = local.es_produccion ? "Enabled" : "Disabled"
-  }
-}
-
+# Cifrado del lado del servidor
 resource "aws_s3_bucket_server_side_encryption_configuration" "datos" {
-  bucket = aws_s3_bucket.datos.id
+  bucket = terraform_data.bucket_datos.output.nombre
+
   rule {
     apply_server_side_encryption_by_default {
       sse_algorithm = "AES256"
     }
+  }
+}
+
+# Versionado solo en staging y prod (condicional)
+resource "aws_s3_bucket_versioning" "datos" {
+  bucket = terraform_data.bucket_datos.output.nombre
+
+  versioning_configuration {
+    status = local.es_produccion ? "Enabled" : "Suspended"
   }
 }

@@ -7,7 +7,7 @@ auy1103-eft/
 ├── providers.tf    # Terraform + provider AWS (región según ambiente)
 ├── variables.tf    # Mapas por ambiente: regiones, tamaños, reglas de seguridad...
 ├── locals.tf       # lookup() y condicionales que eligen los valores del ambiente
-├── main.tf         # VPC, subredes, IGW, rutas, Security Group, EC2, S3
+├── main.tf         # VPC, subredes, IGW, rutas, Security Group, EC2, logs CloudWatch, S3
 ├── outputs.tf      # Datos para verificar el despliegue
 └── envs/
     ├── dev.tfvars
@@ -16,12 +16,12 @@ auy1103-eft/
     └── prod.tfvars
 ```
 
-| Ambiente | Región     | Instancia  | N.º EC2 | Disco | Seguridad (entrada)                    | Versionado S3 |
-|----------|------------|------------|---------|-------|----------------------------------------|---------------|
-| dev      | us-east-1  | t2.micro   | 1       | 8 GB  | SSH y HTTP abiertos                    | No            |
-| qa       | us-east-1  | t2.micro   | 1       | 8 GB  | SSH solo desde la VPC, HTTP abierto    | No            |
-| staging  | us-west-2  | t2.small   | 1       | 10 GB | SSH interno, HTTP y HTTPS              | Sí            |
-| prod     | us-west-2  | t2.medium  | 2       | 20 GB | Sin SSH, solo HTTP y HTTPS             | Sí            |
+| Ambiente | Región     | Instancia  | N.º EC2 | Disco | Seguridad (entrada)                    | Retención logs |
+|----------|------------|------------|---------|-------|----------------------------------------|----------------|
+| dev      | us-east-1  | t2.micro   | 1       | 8 GB  | SSH y HTTP abiertos                    | 1 día          |
+| qa       | us-east-1  | t2.micro   | 1       | 8 GB  | SSH solo desde la VPC, HTTP abierto    | 3 días         |
+| staging  | us-west-2  | t2.small   | 1       | 10 GB | SSH interno, HTTP y HTTPS              | 7 días         |
+| prod     | us-west-2  | t2.medium  | 2       | 20 GB | Sin SSH, solo HTTP y HTTPS             | 30 días        |
 
 ---
 
@@ -72,18 +72,19 @@ terraform plan  -var-file=envs/dev.tfvars
 terraform apply -var-file=envs/dev.tfvars    # escribe "yes"
 ```
 
-Al final verás los **outputs** (IP pública, URL, bucket, reglas de seguridad).
+Al final verás los **outputs** (IP pública, URL, grupo de logs, reglas de seguridad).
 
 ### 5. Incorporar nuevos objetos
 
-En este proyecto el objeto nuevo es el **bucket S3** (con bloqueo de acceso público, cifrado y versionado condicional). Si en tu repo de la EP3 aún no lo tienes:
+Se agregan dos objetos nuevos por ambiente:
 
-1. Copia en tu `main.tf` el bloque **"Nuevos objetos: bucket S3 por ambiente"** (recursos `random_id`, `aws_s3_bucket` y sus tres configuraciones).
-2. Agrega el output `bucket_s3` en `outputs.tf`.
-3. Como `random` es un provider nuevo, vuelve a ejecutar `terraform init`.
-4. Ejecuta:
+1. **Grupo de logs de CloudWatch** (`aws_cloudwatch_log_group.app`), con la retención parametrizada en `var.retencion_logs_dias`.
+2. **Bucket S3** con bloqueo de acceso público, cifrado AES256 y versionado solo en staging y prod.
+
+> **Restricción del Learner Lab:** su política (SCP) niega `s3:GetBucketObjectLockConfiguration`, una lectura que el recurso `aws_s3_bucket` hace siempre, y el `apply` falla con `AccessDenied`. Por eso el bucket se crea y se elimina con la AWS CLI desde `terraform_data` (provisioners `local-exec`), y su configuración (acceso público, cifrado, versionado) se mantiene como recursos normales de Terraform. Requiere tener la AWS CLI instalada.
 
 ```bash
+terraform init                               # random y terraform_data no requieren provider nuevo
 terraform plan  -var-file=envs/dev.tfvars    # deben aparecer solo los recursos nuevos con "+ create"
 terraform apply -var-file=envs/dev.tfvars
 ```
@@ -100,13 +101,15 @@ terraform state list
 aws ec2 describe-instances --region us-east-1 \
   --filters "Name=tag:Ambiente,Values=dev" \
   --query "Reservations[].Instances[].[InstanceId,InstanceType,State.Name,PublicIpAddress]" --output table
-aws s3 ls | grep auy1103
+aws logs describe-log-groups --log-group-name-prefix /auy1103 --region us-east-1
+aws s3 ls | findstr auy1103
 ```
 
 Desde la consola web (botón **AWS** del Learner Lab), **revisa que la región arriba a la derecha sea la del ambiente**:
 - **VPC** → `auy1103-dev-vpc`, sus 2 subredes, IGW y tabla de rutas.
 - **EC2** → instancia `auy1103-dev-web-1` en estado *running*; pestaña **Security** con sus reglas.
-- **S3** → bucket `auy1103-dev-datos-xxxxxx`.
+- **CloudWatch → Log groups** → `/auy1103/dev/app` con retención de 1 día.
+- **S3** → bucket `auy1103-dev-datos-xxxxxx` (pestaña *Permissions*: acceso público bloqueado).
 - Abre en el navegador la URL de `urls_web` (espera 1–2 minutos tras crear la instancia): debe mostrar `DEV - instancia 1 - t2.micro`.
 
 ---
@@ -121,7 +124,7 @@ Desde la consola web (botón **AWS** del Learner Lab), **revisa que la región a
 | 4 ambientes | `variable "ambiente"` con `validation` + `envs/*.tfvars` + workspaces | Solo se aceptan dev, qa, staging y prod; cada uno con su propio estado. |
 | Regiones parametrizadas | `variables.tf` → `regiones`; `providers.tf` → `region = local.region` | La región cambia por ambiente; la validación limita a las permitidas por Learner Lab. |
 | Políticas de seguridad parametrizadas | `variables.tf` → `reglas_ingreso`; `main.tf` → bloque `dynamic "ingress"` | Cada ambiente tiene reglas distintas: prod sin SSH, dev abierto, etc. |
-| Condicionales y funciones | `locals.tf` | `lookup`, `contains`, `cidrsubnet`, `upper`, operador `? :` (versionado S3, monitoreo, `force_destroy`). |
+| Condicionales y funciones | `locals.tf` | `lookup`, `contains`, `cidrsubnet`, `upper`, operador `? :` (monitoreo detallado, llave SSH). |
 
 ### Volver a ejecutar en los 4 ambientes
 
@@ -152,7 +155,8 @@ Qué deberías comprobar (y capturar):
 - dev y qa en **us-east-1**; staging y prod en **us-west-2** (cambia la región en la consola para verlos).
 - Tipos distintos: t2.micro / t2.micro / t2.small / t2.medium; prod con **2 instancias**.
 - Security Group de **prod sin puerto 22**; el de dev con 22 abierto.
-- Bucket de staging y prod con **Versioning: Enabled**.
+- Grupos de logs con retención 1 / 3 / 7 / 30 días según el ambiente.
+- Buckets de staging y prod con **Bucket Versioning: Enabled**; dev y qa en *Suspended*.
 
 Prueba de la validación (buena evidencia):
 
@@ -187,7 +191,6 @@ for amb in prod staging qa dev; do
 done
 ```
 
-En staging y prod el bucket tiene `force_destroy = false`; si el destroy falla porque el bucket tiene archivos, vacíalo primero en la consola S3.
 
 ---
 
@@ -199,5 +202,6 @@ En staging y prod el bucket tiene `force_destroy = false`; si el destroy falla p
 | `UnauthorizedOperation` al crear EC2 | Tipo de instancia o región no permitidos en Learner Lab | Usa t2/t3 hasta *large*, solo us-east-1 / us-west-2. |
 | `InvalidKeyPair.NotFound` | La llave no existe en esa región | Deja `nombre_llave` vacío para ese ambiente. |
 | `Inconsistent dependency lock file` | Provider nuevo agregado | `terraform init -upgrade`. |
-| `BucketAlreadyExists` | Nombre de bucket repetido | El sufijo `random_id` lo evita; no fijes el nombre a mano. |
+| `AccessDenied ... s3:GetBucketObjectLockConfiguration` | El Learner Lab bloquea una lectura que hace `aws_s3_bucket` | Crear el bucket con la AWS CLI desde `terraform_data` (así está en `main.tf`). |
+| `'aws' no se reconoce...` en un `local-exec` | Falta la AWS CLI | Instalar la AWS CLI y volver a ejecutar. |
 | Plan quiere destruir todo otro ambiente | Workspace equivocado | `terraform workspace show` y cambia con `select`. |

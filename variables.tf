@@ -138,3 +138,17 @@ variable "nombre_llave" {
     prod    = ""
   }
 }
+
+############################################
+# Retencion de logs de CloudWatch por ambiente
+############################################
+variable "retencion_logs_dias" {
+  description = "Dias que se conservan los logs de CloudWatch por ambiente"
+  type        = map(number)
+  default = {
+    dev     = 1
+    qa      = 3
+    staging = 7
+    prod    = 30
+  }
+}
